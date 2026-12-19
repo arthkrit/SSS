@@ -1,3 +1,13 @@
-﻿~$*
+# Office lock files
+~$*
+
+# Python
 __pycache__/
 *.pyc
+
+# Chrome profile: contains login session, cookies, history. Never commit.
+shopee_schedule_chrome_profile/
+
+# Run output (Excel, checkpoints, debug pages)
+shopee_mobile_bestsellers_output/
+*.tmp.xlsx
