@@ -1,17 +1,19 @@
-"""Telegram pairing and notifications."""
+"""Telegram pairing (token kept in Windows Credential Manager) and run notifications."""
 
-import re
 import json
 import os
+import re
 import subprocess
 import warnings
+
 from getpass import GetPassWarning, getpass
-from secrets import token_hex
 from pathlib import Path
+from secrets import token_hex
 from urllib.request import Request, urlopen
 
-from .config import TELEGRAM_ACCOUNT, TELEGRAM_SERVICE, TOP_PER_CATEGORY
+from .config import TELEGRAM_ACCOUNT, TELEGRAM_SERVICE
 from .text_utils import now
+
 
 class TelegramError(Exception):
     pass
@@ -101,7 +103,7 @@ def setup_telegram(*, use_clipboard=False):
         chat_id = chat_ids.pop()
         telegram_request(token, "sendMessage", {
             "chat_id": chat_id,
-            "text": f"เชื่อมต่อ Telegram กับงานเก็บ Top {TOP_PER_CATEGORY} สินค้าขายดีของ Shopee แล้ว",
+            "text": "เชื่อมต่อ Telegram กับงานเก็บ Top 50 สินค้าขายดีของ Shopee แล้ว",
         })
         store.set_password(TELEGRAM_SERVICE, TELEGRAM_ACCOUNT, json.dumps({"token": token, "chat_id": chat_id}))
         print("Telegram setup complete." if use_clipboard else "ตั้งค่า Telegram สำเร็จ")
@@ -137,11 +139,11 @@ def send_collection_result(result):
         elif not result.files_saved:
             status = "รอบนี้มีปัญหาขณะบันทึกไฟล์"
         elif result.finished:
-            status = "เก็บข้อมูลเสร็จครบเป้าหมาย"
+            status = "เก็บข้อมูลเสร็จ" if result.top_count else "รอบนี้ไม่พบรายการ Top 50"
         else:
-            status = "รอบนี้ได้ข้อมูลไม่ครบเป้าหมาย"
+            status = "รอบนี้หยุดก่อนเก็บเสร็จ"
         scope = f" • {result.category_label}" if result.category_label else ""
-        message = f"Shopee Top {TOP_PER_CATEGORY} สินค้าขายดี{scope}\n{status}\nเวลา {now()} • {result.top_count} แถวสินค้ามือ 1 ใน Top {TOP_PER_CATEGORY}"
+        message = f"Shopee Top 50 สินค้าขายดี{scope}\n{status}\nเวลา {now()} • {result.top_count} แถวใน Top 50"
         telegram_request(config["token"], "sendMessage", {"chat_id": config["chat_id"], "text": message})
         print("[Telegram] ส่งแจ้งเตือนแล้ว")
     except TelegramError as error:

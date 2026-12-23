@@ -9,5 +9,12 @@ __pycache__/
 shopee_schedule_chrome_profile/
 
 # Run output (Excel, checkpoints, debug pages)
-shopee_mobile_bestsellers_output/
+shopee_main_bestsellers_output/
 *.tmp.xlsx
+*.tmp
+
+# Pages saved from the browser (input for saved-page mode; may hold session data)
+*Shopee Thailand.html
+*Shopee Thailand_files/
+*.mhtml
+*.mht

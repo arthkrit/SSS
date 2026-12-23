@@ -1,29 +1,24 @@
-"""Listing pages, pagination, category URLs and bestseller sort."""
+"""Listing page flow: select the bestseller tab, scroll for links, go to the next page."""
 
 from collections import Counter
-from time import sleep, monotonic
-from urllib.parse import urlsplit, parse_qs
+from time import monotonic, sleep
+from urllib.parse import parse_qs, urlsplit
+
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.common.exceptions import TimeoutException, StaleElementReferenceException, ElementClickInterceptedException
 
-from .config import (
-    BOTTOM_CHECKS,
-    MAX_SCROLLS_PER_PAGE,
-    NEXT_SELECTORS,
-    PAGE_TIMEOUT,
-    SAVE_EVERY,
-    SCROLL_PAUSE,
-    StopCollection,
-)
-from .text_utils import category_ids
-from .page_access import (
-    FIND_BESTSELLER_CONTROL_JS,
-    ensure_access,
-    read_page,
-    stop_reason,
-)
-from .product_detail import create_row, inspect_product
+from .config import BOTTOM_CHECKS, MAX_SCROLLS_PER_PAGE, NEXT_SELECTORS, PAGE_TIMEOUT, SCROLL_PAUSE
+from .errors import StopCollection
+from .page_access import ensure_access, stop_reason
+from .page_reader import FIND_BESTSELLER_CONTROL_JS, read_page
+from .rows import create_row
+from .urls import category_ids
+
 
 # ==========================================================
 # 23. AUTO SCROLL
@@ -108,6 +103,11 @@ def collect_page_links(
                     if row.get("sold_count") is None and item.get("sold_count") is not None:
                         row["sold_count"] = item["sold_count"]
                         row["sold_label"] = item["sold_label"]
+                        changed = True
+
+                    text = (item.get("listing_text") or "")[:500]
+                    if len(text) > len(row["listing_text"]):
+                        row["listing_text"] = text
                         changed = True
 
                     # เติมราคาที่โหลดภายหลัง
@@ -225,168 +225,6 @@ def collect_page_links(
         False
 
     )
-
-
-def process_products(
-    driver,
-    page_rows,
-    checkpoint,
-    save_excel_callback,
-    opened_products,
-    *,
-    on_product_finished=None,
-):
-
-    listing_handle = driver.current_window_handle
-    listing_url = driver.current_url
-
-    checked = 0
-
-    for row in page_rows:
-
-        key = (row["shop_id"], row["item_id"])
-        if key in opened_products:
-            continue
-
-        ensure_access(driver, listing_url)
-        checked += 1
-
-        print("\n" + "-" * 60)
-
-        print(
-            f"กำลังอ่านสินค้าลำดับที่ {checked}",
-            flush=True
-        )
-
-        print(row["url"])
-
-        detail_handle = None
-
-        try:
-
-            driver.switch_to.new_window("tab")
-
-            detail_handle = (
-                driver.current_window_handle
-            )
-
-            inspect_product(driver, row)
-
-            opened_products.add(key)
-            checkpoint()
-
-            print(
-
-                "ชื่อสินค้า:",
-
-                row["name"] or "ไม่พบ"
-
-            )
-
-            print(
-
-                "ราคา:",
-
-                row["price"] or "ไม่พบ"
-
-            )
-
-            print(
-
-                "Price Source:",
-
-                row["price_source"] or "ไม่พบ"
-
-            )
-
-            print(
-
-                "คำอธิบาย:",
-
-                len(row["description"]),
-
-                "ตัวอักษร"
-
-            )
-
-            print(
-
-                "Brand:",
-
-                row["brand"] or "ไม่พบ"
-
-            )
-
-            print(
-
-                "Brand Source:",
-
-                row["brand_source"] or "ไม่พบ"
-
-            )
-
-            print(
-
-                "Category:",
-
-                row["category"] or "ไม่พบ"
-
-            )
-
-            print(
-
-                "Category Source:",
-
-                row["category_source"] or "ไม่พบ"
-
-            )
-
-            stock_count = row.get("stock_count")
-            print("Stock Count:", stock_count if stock_count is not None else "ไม่แสดง")
-            print("Stock Availability:", row.get("stock_status", "ไม่แสดง"))
-            print("Main Image URL:", row["main_image_url"] or "ไม่พบ")
-            print("Image Source:", row["image_source"] or "ไม่พบ")
-
-            print(
-
-                "Classification:",
-
-                row["classification"]
-
-            )
-
-            print(
-
-                "Status:",
-
-                row["status"]
-
-            )
-
-            if checked % SAVE_EVERY == 0:
-
-                save_excel_callback()
-
-        finally:
-
-            if detail_handle:
-
-                if detail_handle in driver.window_handles:
-
-                    driver.switch_to.window(
-                        detail_handle
-                    )
-
-                    driver.close()
-
-            if listing_handle in driver.window_handles:
-
-                driver.switch_to.window(
-                    listing_handle
-                )
-
-        if on_product_finished is not None:
-            on_product_finished(row)
 
 
 # ==========================================================

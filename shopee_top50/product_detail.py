@@ -1,151 +1,34 @@
-"""Product rows, detail extraction and condition checks."""
+"""Open each product in a new tab, wait for it to load, and fill in its row."""
 
-import re
-from time import sleep, monotonic
+from time import monotonic, sleep
 from uuid import uuid4
+
 from bs4 import BeautifulSoup
 from selenium.common.exceptions import (
+    JavascriptException,
     TimeoutException,
     WebDriverException,
-    StaleElementReferenceException,
-    ElementClickInterceptedException,
-    JavascriptException,
 )
 
+from .brand import classify_product
+from .condition import read_structured_conditions
 from .config import (
-    DEBUG_DIR,
-    FIELD_SOURCES,
-    MAX_DEBUG_FILES,
-    PRODUCT_MIN_WAIT,
-    PRODUCT_POLL_INTERVAL,
-    PRODUCT_READY_TIMEOUT,
-    PRODUCT_STABLE_CHECKS,
-    REQUIRED_FIELDS,
+    DEBUG_DIR, MAX_DEBUG_FILES, PRODUCT_BRAND_WAIT, PRODUCT_MIN_WAIT,
+    PRODUCT_POLL_INTERVAL, PRODUCT_READY_TIMEOUT, PRODUCT_STABLE_CHECKS,
+    REQUIRED_FIELDS, SAVE_EVERY,
 )
-from .text_utils import (
-    classify_product,
-    clean_text,
-    now,
-    product_key,
-)
-from .sold_stock import (
-    STOCK_KEYS,
-    read_detail_sold,
-    read_stock,
-    read_variant_stocks,
-)
-from .page_access import ProductPageIssue, check_product_unavailable, ensure_access
+from .errors import AccessBlocked, ProductPageIssue
+from .page_access import check_product_unavailable, ensure_access
 from .product_parse import (
-    read_brand_category,
-    read_description,
-    read_main_image_url,
-    read_name,
-    read_price,
-    read_product_json,
+    read_brand_category, read_description, read_main_image_url,
+    read_name, read_price, read_product_json,
 )
-
-# ==========================================================
-# 19. CREATE PRODUCT ROW
-# ==========================================================
-
-def create_row(item, source_url, page_number):
-
-    shop_id = item["shop_id"]
-
-    item_id = item["item_id"]
-
-    listing_price = item.get(
-        "listing_price", ""
-    )
-
-    listing_main_image = item.get(
-        "listing_main_image_url", ""
-    )
-
-    return {
-
-        "name": item.get("listing_title", ""),
-
-        "url": (
-            "https://shopee.co.th/product/"
-            f"{shop_id}/{item_id}"
-        ),
-
-        "original_url": item["url"],
-
-        "price": listing_price,
-
-        "price_source": (
-            "Listing Page"
-            if listing_price else ""
-        ),
-
-        "description": "",
-
-        "main_image_url": listing_main_image,
-
-        "image_source": (
-            "Listing Page"
-            if listing_main_image else ""
-        ),
-
-        "sold_count": item.get("sold_count"),
-        "sold_label": item.get("sold_label", ""),
-
-        "listing_price": listing_price,
-
-        "listing_main_image_url": listing_main_image,
-
-        "shop_id": shop_id,
-
-        "item_id": item_id,
-
-        "brand": "",
-
-        "category": "",
-
-        "brand_source": "",
-
-        "category_source": "",
-
-        "page": page_number,
-
-        "source_url": source_url,
-
-        "classification": "Review",
-
-        "status": "Link collected",
-
-        "datetime": now()
-
-    }
-
-
-# ==========================================================
-# 20. DATA STATUS
-# ==========================================================
-
-def update_status(row):
-
-    missing = [
-
-        field
-
-        for field in REQUIRED_FIELDS
-
-        if not row.get(field)
-
-    ]
-
-    row["status"] = (
-
-        "Missing: " + ", ".join(missing)
-
-        if missing
-
-        else "Complete"
-
-    )
+from .rating import RATING_KEYS, read_rating
+from .rows import fill_blank_fields, update_status
+from .sold import read_detail_sold
+from .stock import STOCK_KEYS, read_stock
+from .text_utils import clean_text, now
+from .urls import product_key
 
 
 # ==========================================================
@@ -230,7 +113,7 @@ def save_debug(driver, row):
 # ==========================================================
 
 def wait_for_product_details(driver, row, expected):
-    """Wait for core fields, then read the requested product fields."""
+    """Wait for core fields, giving Brand a short grace period."""
     started = monotonic()
     deadline = started + PRODUCT_READY_TIMEOUT
     last_signature = None
@@ -256,7 +139,7 @@ def wait_for_product_details(driver, row, expected):
                 price, _ = read_price(driver, product, soup, {})
                 description = read_description(product, soup)
                 main_image, _ = read_main_image_url(driver, product, soup, {})
-                _, category, _, _, _ = read_brand_category(
+                brand, category, _, _ = read_brand_category(
                     driver, product, soup, name
                 )
                 if clean_text(name).casefold() in {
@@ -274,9 +157,12 @@ def wait_for_product_details(driver, row, expected):
                     last_signature = signature
                     if (stable_count >= PRODUCT_STABLE_CHECKS
                             and monotonic() - started >= PRODUCT_MIN_WAIT
+                            and (brand or monotonic() - started >= PRODUCT_BRAND_WAIT)
                             and monotonic() <= deadline):
                         print("[READY] ข้อมูลหลักพร้อมและคงที่ "
                               f"({monotonic() - started:.1f} วินาที)", flush=True)
+                        if not brand:
+                            print("[INFO] ไม่พบ Brand ภายในเวลารอที่กำหนด — บันทึกข้อมูลหลักตามที่พบจริง", flush=True)
                         return True
                 else:
                     last_signature = None
@@ -298,88 +184,6 @@ def wait_for_product_details(driver, row, expected):
                   + " | อ่านข้อมูลที่มีและบันทึกสถานะตามจริง", flush=True)
             return False
         sleep(min(PRODUCT_POLL_INTERVAL, remaining))
-
-
-NEW_TITLE = re.compile(
-    r"มือ\s*(?:1(?![0-9])|หนึ่ง)|เครื่องใหม่"
-    r"|สินค้าใหม่\s*100\s*%|\bbrand new\b",
-    re.I,
-)
-NEW_DESCRIPTION = re.compile(
-    r"(?:สภาพ(?:สินค้า|เครื่อง)?\s*[:：]\s*(?:ใหม่|มือ\s*(?:1(?![0-9])|หนึ่ง)|new\b)"
-    r"|(?:สินค้า|ตัวเครื่อง|เครื่องนี้)\s*(?:เป็น|สภาพ)\s*(?:เครื่องใหม่|มือ\s*(?:1(?![0-9])|หนึ่ง))"
-    r"|สินค้าใหม่\s*100\s*%|\bcondition\s*[:：]\s*(?:new|brand new)\b)",
-    re.I,
-)
-NON_NEW_TEXT = re.compile(
-    r"มือ\s*(?:2(?![0-9])|สอง)|เครื่อง(?:โชว์|สาธิต|รีเฟอร์บิช|ปรับสภาพ)"
-    r"|(?:ไม่ใช่|เหมือน|เทียบเท่า)\s*(?:สินค้า)?(?:เครื่องใหม่|มือ\s*(?:1(?![0-9])|หนึ่ง))"
-    r"|\b(?:pre[- ]?owned|second[- ]?hand|refurbished|open[- ]box|renewed)\b",
-    re.I,
-)
-NON_NEW_DESCRIPTION = re.compile(
-    r"(?:สภาพ(?:สินค้า|เครื่อง)?\s*[:：]\s*(?:ใช้แล้ว|ผ่านการใช้งาน|used\b)"
-    r"|(?:สินค้า|ตัวเครื่อง|เครื่องนี้)\s*(?:เป็น|เคย)\s*(?:สินค้าที่)?(?:ใช้แล้ว|ผ่านการใช้งาน)"
-    r"|\bcondition\s*[:：]\s*used\b)",
-    re.I,
-)
-
-
-def read_structured_conditions(product):
-    conditions = []
-    branches = [product]
-    while branches:
-        branch = branches.pop()
-        if isinstance(branch, list):
-            branches.extend(branch)
-        elif isinstance(branch, dict):
-            condition = branch.get("itemCondition")
-            if isinstance(condition, dict):
-                condition = condition.get("@id") or condition.get("name")
-            if isinstance(condition, str):
-                conditions.append(condition)
-            branches.extend(branch[key] for key in ("offers", "hasVariant") if key in branch)
-    return conditions
-
-
-def product_condition(row):
-    name = row.get("name") or ""
-    description = row.get("description") or ""
-    conditions = {
-        re.split(r"[/#]", value.strip().casefold())[-1]
-        for value in row.get("declared_conditions", [])
-    }
-    non_new = conditions & {"usedcondition", "refurbishedcondition", "damagedcondition", "used", "refurbished"}
-    if non_new:
-        return "มือ 2 หรือปรับสภาพ", "itemCondition: " + ", ".join(sorted(non_new))
-
-    for pattern, value, source in (
-        (NON_NEW_TEXT, name, "ชื่อสินค้า"),
-        (NON_NEW_TEXT, description, "คำอธิบาย"),
-        (NON_NEW_DESCRIPTION, description, "คำอธิบาย"),
-    ):
-        match = pattern.search(value)
-        if match:
-            return "ต้องตรวจสภาพ", f"{source}: {match.group()}"
-
-    if conditions & {"newcondition", "new"}:
-        return "มือ 1", "itemCondition: NewCondition"
-    for pattern, value, source in (
-        (NEW_TITLE, name, "ชื่อสินค้า"),
-        (NEW_DESCRIPTION, description, "คำอธิบาย"),
-    ):
-        match = pattern.search(value)
-        if match:
-            # A negation immediately before a condition claim makes it ambiguous.
-            before = value[max(0, match.start() - 12):match.start()]
-            if re.search(r"(?:ไม่ใช่|ไม่เป็น|ไม่ใช่สินค้า|not)\s*$", before, re.I):
-                return "ต้องตรวจสภาพ", f"{source}: {before.strip()} {match.group()}"
-            return "มือ 1", f"{source}: {match.group()}"
-    return "ไม่ระบุสภาพ", ""
-
-
-def is_confirmed_new(row):
-    return row.get("classification") == "Category Product" and product_condition(row)[0] == "มือ 1"
 
 
 def extract_details(driver, row):
@@ -420,7 +224,12 @@ def extract_details(driver, row):
     }:
         raise ProductPageIssue("Review", "ยังยืนยันชื่อสินค้าจากหน้าเว็บไม่ได้")
     row["name"] = name
+    row["name_source"] = "Product Page"
     row["detail_sold_label"] = read_detail_sold(driver, name)
+    try:
+        row.update(read_rating(driver, product, name))
+    except JavascriptException:
+        row.update({"rating": "", "rating_count": "", "rating_source": "อ่านเรทติ้งไม่ได้"})
     for key in STOCK_KEYS:
         row.pop(key, None)
 
@@ -488,9 +297,7 @@ def extract_details(driver, row):
 
         brand_source,
 
-        category_source,
-
-        brand_raw
+        category_source
 
     ) = read_brand_category(
 
@@ -505,7 +312,6 @@ def extract_details(driver, row):
     )
 
     row["brand"] = brand
-    row["brand_raw"] = brand_raw
 
     row["category"] = category
 
@@ -513,20 +319,10 @@ def extract_details(driver, row):
 
     row["category_source"] = category_source
 
-    # Stock: shown label first, then the quantity-box probe.
-    # Runs after price is read because the probe changes the quantity box.
     try:
         row.update(read_stock(driver))
     except JavascriptException:
         row["stock_status"] = "อ่านสต็อกไม่ได้"
-
-    # Per-option stock (clicks options, so it runs after price is read)
-    try:
-        variant_stock = read_variant_stocks(driver)
-    except (JavascriptException, StaleElementReferenceException, ElementClickInterceptedException):
-        variant_stock = {"stock_by_option": "อ่านสต็อกแยกตัวเลือกไม่ได้"}
-    if variant_stock:
-        row.update(variant_stock)
 
     # Classification
 
@@ -584,13 +380,16 @@ def inspect_product(driver, row, *, fill_only=False):
         return
 
     if fill_only:
+        if row.get("name_source") == "URL":
+            row["name"], row["name_source"] = candidate["name"], candidate["name_source"]
         fill_blank_fields(row, candidate)
         row["classification"] = candidate["classification"]
         row["declared_conditions"] = candidate.get("declared_conditions", [])
-        if candidate.get("brand_raw"):
-            row["brand_raw"] = candidate["brand_raw"]
         if candidate.get("detail_sold_label"):
             row["detail_sold_label"] = candidate["detail_sold_label"]
+        if candidate.get("rating") or not row.get("rating"):
+            for key in RATING_KEYS:
+                row[key] = candidate.get(key, "")
         for key in STOCK_KEYS:
             if key in candidate:
                 row[key] = candidate[key]
@@ -602,14 +401,169 @@ def inspect_product(driver, row, *, fill_only=False):
         row.update(candidate)
 
 
-# ==========================================================
-# 31. SAVE RAW / FILTERED
-# ==========================================================
+def process_products(
+    driver,
+    page_rows,
+    checkpoint,
+    save_excel_callback,
+    opened_products,
+    *,
+    on_product_finished=None,
+):
 
-def fill_blank_fields(target, source):
-    for field in REQUIRED_FIELDS:
-        if not target.get(field) and source.get(field):
-            target[field] = source[field]
-            if field in FIELD_SOURCES:
-                key = FIELD_SOURCES[field]
-                target[key] = source.get(key, "")
+    listing_handle = driver.current_window_handle
+    listing_url = driver.current_url
+
+    checked = 0
+
+    for row in page_rows:
+
+        key = (row["shop_id"], row["item_id"])
+        if key in opened_products:
+            continue
+
+        ensure_access(driver, listing_url)
+        checked += 1
+
+        print("\n" + "-" * 60)
+
+        print(
+            f"กำลังอ่านสินค้าลำดับที่ {checked}",
+            flush=True
+        )
+
+        print(row["url"])
+
+        detail_handle = None
+
+        try:
+
+            driver.switch_to.new_window("tab")
+
+            detail_handle = (
+                driver.current_window_handle
+            )
+
+            inspect_product(driver, row)
+
+            opened_products.add(key)
+            checkpoint()
+
+            print(
+
+                "ชื่อสินค้า:",
+
+                row["name"] or "ไม่พบ"
+
+            )
+
+            print(
+
+                "ราคา:",
+
+                row["price"] or "ไม่พบ"
+
+            )
+
+            print(
+
+                "Price Source:",
+
+                row["price_source"] or "ไม่พบ"
+
+            )
+
+            print(
+
+                "คำอธิบาย:",
+
+                len(row["description"]),
+
+                "ตัวอักษร"
+
+            )
+
+            print(
+
+                "Brand:",
+
+                row["brand"] or "ไม่พบ"
+
+            )
+
+            print(
+
+                "Brand Source:",
+
+                row["brand_source"] or "ไม่พบ"
+
+            )
+
+            print(
+
+                "Category:",
+
+                row["category"] or "ไม่พบ"
+
+            )
+
+            print(
+
+                "Category Source:",
+
+                row["category_source"] or "ไม่พบ"
+
+            )
+
+            print("Rating:", row.get("rating") or "ไม่พบ", "|", row.get("rating_source", ""))
+            stock_count = row.get("stock_count")
+            print("Stock Count:", stock_count if stock_count is not None else "ไม่แสดง")
+            print("Main Image URL:", row["main_image_url"] or "ไม่พบ")
+            print("Image Source:", row["image_source"] or "ไม่พบ")
+
+            print(
+
+                "Classification:",
+
+                row["classification"]
+
+            )
+
+            print(
+
+                "Status:",
+
+                row["status"]
+
+            )
+
+            if checked % SAVE_EVERY == 0:
+
+                save_excel_callback()
+
+        except AccessBlocked:
+
+            # Leave the blocked product tab open.
+            detail_handle = None
+            raise
+
+        finally:
+
+            if detail_handle:
+
+                if detail_handle in driver.window_handles:
+
+                    driver.switch_to.window(
+                        detail_handle
+                    )
+
+                    driver.close()
+
+            if listing_handle in driver.window_handles:
+
+                driver.switch_to.window(
+                    listing_handle
+                )
+
+        if on_product_finished is not None:
+            on_product_finished(row)

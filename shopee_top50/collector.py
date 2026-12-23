@@ -1,41 +1,28 @@
-"""Collection run orchestration."""
+"""Collect one main category end to end, and loop over the selected categories."""
 
 import traceback
+
 from dataclasses import dataclass
 from time import sleep
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import parse_qs, urlsplit
+
 from selenium.common.exceptions import TimeoutException, WebDriverException
 
-from .config import (
-    BATCH_PAUSE_SECONDS,
-    DEBUG_DIR,
-    MOBILE_TABLET_CATEGORY_ID,
-    MOBILE_TARGETS,
-    OUTPUT_DIR,
-    PRODUCTS_PER_BATCH,
-    RUN_ID,
-    StopCollection,
-    TOP_PER_CATEGORY,
-)
-from .text_utils import category_ids, clean_category_url
-from .page_access import ensure_access
-from .product_detail import is_confirmed_new
-from .listing import (
-    click_next_page,
-    collect_page_links,
-    process_products,
-    select_bestseller_sort,
-    wait_for_next_page,
-)
-from .excel_export import (
-    build_top_rows,
-    group_products,
-    merge_product_group,
-    ranked_detail_candidates,
-    save_checkpoint,
-    save_results,
-)
 from .browser import open_collector_browser
+from .checkpoint import load_recent_details, reuse_details, save_checkpoint
+from .config import (
+    BATCH_PAUSE_SECONDS, DEBUG_DIR, MAIN_CATEGORIES, OUTPUT_DIR,
+    PRODUCTS_PER_BATCH, RUN_ID, TOP_PER_CATEGORY,
+)
+from .errors import AccessBlocked, StopCollection
+from .excel_export import save_results
+from .listing import click_next_page, collect_page_links, select_bestseller_sort, wait_for_next_page
+from .page_access import ensure_access, wait_before_closing
+from .product_detail import process_products
+from .rows import build_top_rows, group_products, merge_product_group, top_listing_rows
+from .telegram_notify import send_collection_result
+from .urls import category_ids, clean_category_url
+
 
 @dataclass
 class CollectionResult:
@@ -44,65 +31,45 @@ class CollectionResult:
     top_count: int
     reason: str
     category_label: str = ""
+    # Set only when Shopee blocked access; the caller closes this browser.
+    open_driver: object = None
 
     @property
     def exit_code(self):
         return 0 if self.finished and self.files_saved and self.top_count > 0 else 1
 
 
-@dataclass
-class BatchProgress:
-    goal: int
-    count: int = 0
-
-
-def run_collection(requested_category_id=None):
+def run_collection(category_ids_to_run=tuple(entry[0] for entry in MAIN_CATEGORIES), details=False):
+    """Collect each main category into its own files; return True if all finished."""
     if input("ยืนยันว่าได้รับอนุญาตให้เก็บข้อมูล (y/n): ").strip().lower() != "y":
         return None
-    # Default: the main category only. --category-id can still pick a subcategory.
-    requested_category_id = requested_category_id or MOBILE_TABLET_CATEGORY_ID
-    targets = [entry for entry in MOBILE_TARGETS if entry[0] == requested_category_id]
-    batch = BatchProgress(goal=TOP_PER_CATEGORY * len(targets))
-    raw_all = []
-    selected_rows = {label: [] for _, label, _ in targets}
-    statuses = []
-    finished = True
-
-    for category_id, label, url in targets:
-        category_rows = []
+    targets = [entry for entry in MAIN_CATEGORIES if entry[0] in category_ids_to_run]
+    success = True
+    for number, (category_id, label, url) in enumerate(targets, 1):
+        print(f"\n##### หมวดที่ {number}/{len(targets)}: {label} ({category_id}) #####", flush=True)
         try:
-            result = main(category_id, label, url, raw_rows=category_rows, batch=batch,
-                          run_id=f"{RUN_ID}_{category_id}")
+            result = collect_category(category_id, label, url, f"{category_id}_{RUN_ID}", details)
         except Exception:
             traceback.print_exc()
-            result = CollectionResult(False, False, 0, "บันทึกผลหมวดไม่สำเร็จ", label)
-        raw_all.extend(category_rows)
-        unique_rows = [merge_product_group(rows)[1] for rows in group_products(category_rows).values()]
-        selected_rows[label] = build_top_rows(category_rows, unique_rows).get(label, [])
-        statuses.append(f"{label} {len(selected_rows[label])}/{TOP_PER_CATEGORY} • {result.reason}")
+            result = CollectionResult(False, False, 0, "บันทึกผลไม่สำเร็จ", label)
+        send_collection_result(result)
+        if result.open_driver is not None:
+            wait_before_closing(result.open_driver)
+        success = success and result.exit_code == 0
+        # A block, a crash or Ctrl+C ends the whole run instead of trying the next category.
         if not result.finished or not result.files_saved:
-            finished = False
-            break
-
-    reason = " | ".join(statuses)
-    raw_path, filtered_path, raw_saved, filtered_saved = save_results(
-        raw_all, f"{RUN_ID}_combined", reason, selected_rows_by_category=selected_rows
-    )
-    total = sum(map(len, selected_rows.values()))
-    print(f"ผลรวม {total}/{batch.goal} รายการ", flush=True)
-    if filtered_saved:
-        print(f"ไฟล์ผลรวม: {filtered_path}", flush=True)
-    if raw_saved:
-        print(f"ไฟล์ข้อมูลดิบรวม: {raw_path}", flush=True)
-    return CollectionResult(finished and total == batch.goal, raw_saved and filtered_saved, total, reason,
-                            targets[0][1])
+            if len(targets) > 1:
+                print(f"\nหยุดที่หมวด {label}: {result.reason}", flush=True)
+                print(f"เก็บต่อจากหมวดนี้ด้วย: --start-from {category_id}", flush=True)
+            return False
+    return success
 
 
-def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
+def collect_category(category_id, category_label, category_url, run_id, details=False):
 
     print("=" * 60)
 
-    print(f"Shopee Bestsellers Top {TOP_PER_CATEGORY} — Mobile and Tablets")
+    print("Shopee Bestsellers Top 50 — Main Category")
 
     print("Python + Semi-Automated Selenium")
 
@@ -110,15 +77,20 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
     print("Brand Inference + Category")
 
-    print(f"TOP {TOP_PER_CATEGORY}: เฉพาะสินค้ามือ 1 ในแท็บสินค้าขายดีของหมวด {category_label}")
-    print(f"เก็บชุดละ {PRODUCTS_PER_BATCH} รายการ พัก {BATCH_PAUSE_SECONDS // 60} นาทีระหว่างชุด")
+    print(f"TOP 50: แท็บสินค้าขายดีของหมวด {category_label}")
+    if details:
+        print(f"เปิดหน้าสินค้าไม่เกิน {TOP_PER_CATEGORY} รายการ พัก {BATCH_PAUSE_SECONDS // 60} นาทีทุก {PRODUCTS_PER_BATCH} รายการ")
+    else:
+        print("เก็บจากหน้ารายการเท่านั้น ไม่เปิดหน้าสินค้า (ยังไม่ยืนยันว่าเป็นสินค้ามือ 1)")
 
     print("NO IMAGE DOWNLOAD")
 
     print("=" * 60)
 
+    raw_rows = []
     opened_products = set()
-    confirmed_count = 0
+    opened_count = 0
+    detail_total = 0
 
     completed_pages = set()
 
@@ -128,10 +100,11 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
     reason = "จบการทำงาน"
     collection_finished = False
+    access_blocked = False
 
     checkpoint_path = OUTPUT_DIR / (
 
-        f"mobile_bestsellers_checkpoint_no_dedup_{run_id}.json"
+        f"main_bestsellers_checkpoint_no_dedup_{run_id}.json"
 
     )
 
@@ -150,14 +123,11 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
         save_results(raw_rows, run_id, reason)
 
     def after_product(row):
-        nonlocal confirmed_count
-        if not is_confirmed_new(row):
-            return
-        confirmed_count += 1
-        batch.count += 1
-        if batch.count < batch.goal and batch.count % PRODUCTS_PER_BATCH == 0:
+        nonlocal opened_count
+        opened_count += 1
+        if opened_count < detail_total and opened_count % PRODUCTS_PER_BATCH == 0:
             minutes = BATCH_PAUSE_SECONDS // 60
-            message = f"เก็บสินค้ามือ 1 รวม {batch.count}/{batch.goal} รายการ พัก {minutes} นาที"
+            message = f"เปิดหน้าสินค้าแล้ว {opened_count}/{detail_total} รายการ พัก {minutes} นาที"
             save_excel_callback(message)
             print(f"[BATCH PAUSE] {message}", flush=True)
             sleep(BATCH_PAUSE_SECONDS)
@@ -178,10 +148,7 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
         main_page = ensure_access(driver)
         root_url = clean_category_url(main_page["url"])
-        expected_ids = (
-            (MOBILE_TABLET_CATEGORY_ID,) if category_id == MOBILE_TABLET_CATEGORY_ID
-            else (MOBILE_TABLET_CATEGORY_ID, category_id)
-        )
+        expected_ids = (category_id,)
         if category_ids(root_url) != expected_ids:
             # Shopee can return to its home page after a manual sign-in.
             driver.get(category_url)
@@ -316,13 +283,8 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
             )
 
-            process_products(
-                driver, ranked_detail_candidates(raw_rows),
-                checkpoint, save_excel_callback, opened_products,
-                on_product_finished=after_product,
-            )
-            if confirmed_count >= TOP_PER_CATEGORY:
-                reason = f"เก็บสินค้ามือ 1 ครบ {TOP_PER_CATEGORY} รายการในหมวด {category_label}"
+            if len(top_listing_rows(raw_rows)) >= TOP_PER_CATEGORY:
+                reason = f"เก็บสินค้าขายดีครบ {TOP_PER_CATEGORY} รายการในหมวด {category_label}"
                 break
 
             if not reached_bottom:
@@ -378,12 +340,24 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
             page_number += 1
 
+        if details:
+            known = load_recent_details(OUTPUT_DIR)
+            targets = [row for row in top_listing_rows(raw_rows) if not reuse_details(row, known)]
+            detail_total = len(targets)
+            print(f"\nต้องเปิดหน้าสินค้า {detail_total} รายการ (ที่เหลือใช้ข้อมูลจากรอบก่อน)", flush=True)
+            process_products(
+                driver, targets,
+                checkpoint, save_excel_callback, opened_products,
+                on_product_finished=after_product,
+            )
+
         collection_finished = True
         reason = f"จบการเก็บหมวด {category_label}: {reason}"
 
     except StopCollection as error:
 
         reason = str(error)
+        access_blocked = isinstance(error, AccessBlocked)
 
         print(
 
@@ -499,6 +473,22 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
             print(
 
+                "Brand จาก Category:",
+
+                sum(
+
+                    row.get("brand_source")
+
+                    == "Category (inferred)"
+
+                    for row in raw_rows
+
+                )
+
+            )
+
+            print(
+
                 "Brand จาก Product Name:",
 
                 sum(
@@ -587,7 +577,7 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
         finally:
 
-            if driver is not None:
+            if driver is not None and not access_blocked:
 
                 try:
 
@@ -601,4 +591,5 @@ def main(category_id, category_label, category_url, *, raw_rows, batch, run_id):
 
     unique_rows = [merge_product_group(group)[1] for group in group_products(raw_rows).values()]
     top_count = sum(map(len, build_top_rows(raw_rows, unique_rows).values()))
-    return CollectionResult(collection_finished, raw_saved and filtered_saved, top_count, reason, category_label)
+    return CollectionResult(collection_finished, raw_saved and filtered_saved, top_count, reason, category_label,
+                            open_driver=driver if access_blocked else None)

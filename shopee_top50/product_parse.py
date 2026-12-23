@@ -1,18 +1,17 @@
-"""Product data parsers: JSON-LD, name, price, description, brand, category, image."""
+"""Parse a product page: JSON-LD, meta tags, name, price, description, brand, category, image."""
 
-import re
 import json
+import re
+
 from urllib.parse import urljoin
+
 from bs4 import BeautifulSoup
 
+from .brand import infer_brand, normalize_brand
 from .config import IMAGE_SELECTORS, PRICE_PATTERN, PRICE_SELECTORS
-from .text_utils import (
-    clean_text,
-    first_valid_image,
-    infer_brand,
-    normalize_brand,
-    product_key,
-)
+from .text_utils import clean_text
+from .urls import first_valid_image, product_key
+
 
 # ==========================================================
 # 11. JSON-LD
@@ -613,14 +612,6 @@ def read_brand_category(
                 'label, span, div, dt, th'
             );
 
-            const specHeading = Array.from(
-                document.querySelectorAll('h1, h2, h3, h4, div, section')
-            ).find(node => visible(node) && [
-                'ข้อมูลจำเพาะของสินค้า', 'ข้อมูลจำเพาะสินค้า', 'product specifications'
-            ].includes(normalize(node.innerText)));
-
-            const specRoot = specHeading ? specHeading.parentElement : null;
-
             for (const element of elements) {
 
                 if (!visible(element)) {
@@ -634,11 +625,8 @@ def read_brand_category(
                     element.textContent
                 );
 
-                // Shopee's spec table labels the brand row "สินค้า"; accept that
-                // label only inside the spec section, where it cannot mean anything else.
                 const isBrand =
-                    brandLabels.includes(label) ||
-                    (label === 'สินค้า' && specRoot && specRoot.contains(element));
+                    brandLabels.includes(label);
 
                 const isCategory =
                     categoryLabels.includes(label);
@@ -892,11 +880,25 @@ def read_brand_category(
 
                 break
 
-    # Use the brand the product page states; guess from the name only without one.
-    brand_raw = brand
-    brand = normalize_brand(brand)
+    # ======================================================
+    # 6. BRAND INFERENCE
+    # ส่วนที่แก้ไขใหม่
+    # ======================================================
+
     if not brand:
-        brand, brand_source = infer_brand(product_name)
+
+        brand, brand_source = infer_brand(
+
+            product_name,
+
+            category
+
+        )
+
+    # ทำให้ APPLE(แอปเปิล) และ Apple
+    # อยู่ในรูปแบบเดียวกัน
+
+    brand = normalize_brand(brand)
 
     return (
 
@@ -906,9 +908,7 @@ def read_brand_category(
 
         brand_source or "Missing",
 
-        category_source or "Missing",
-
-        brand_raw
+        category_source or "Missing"
 
     )
 
